@@ -1,6 +1,6 @@
 """NEXORA · Telegram Bot API, Python 3.9+. No external dependencies."""
 import sqlite3
-import getpass, json, os, re, secrets, time
+import getpass, json, os, re, time
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -70,6 +70,35 @@ def parse(raw):
     except (ValueError,TypeError,KeyError,RecursionError):
         return None
 
+def recipient():
+    raw=os.getenv("OWNER_ID","").strip()
+    if re.fullmatch(r"[1-9][0-9]{0,15}",raw) and int(raw)<2**52:
+        return int(raw)
+    if raw:
+        print("Проверьте OWNER_ID. Пока доступна отправка вручную.")
+    return None
+
+def draft(uid,payload,en,failed=False):
+    data=json.loads(payload["data"])
+    key=data["id"]
+    if key=="idea":
+        label="Custom project" if en else "Своя задача"
+    else:
+        kind,name,price=PRICES[key]
+        title,usd=EN[key]
+        label=(("Bot" if kind=="Бот" else kind)+f" · {title} · from ${usd}" if en
+               else f"{kind} · {name} · от {rub(price)}")
+    msg=("Hi Andrey! I’d like to discuss a project." if en else "Андрей, здравствуйте! Хочу обсудить проект.")
+    msg+="\n"+label+"\n\n"+data["task"].strip()
+    # Do not put customer details into URLs.
+    send(uid,msg,link_preview_options={"is_disabled":True})
+    notice=(("Delivery not confirmed." if failed else "Draft ready. Nothing has been sent yet.")+
+            " Forward the message above to @neksoradev or copy it into the chat and press Send." if en else
+            ("Доставка не подтверждена." if failed else "Черновик готов. Заявка ещё не отправлена.")+
+            " Перешлите сообщение выше Андрею (@neksoradev) или скопируйте его в чат и нажмите «Отправить».")
+    buttons=[[dict(text="Message Andrey" if en else "Написать Андрею",url=CONTACT)]]
+    return send(uid,notice,reply_markup=dict(inline_keyboard=buttons))
+
 def handle(m):
     chat=m.get("chat",{})
     if chat.get("type")!="private" or chat.get("id")!=m.get("from",{}).get("id"):
@@ -79,11 +108,8 @@ def handle(m):
     fallback="en" if (m["from"].get("language_code") or "ru").startswith("en") else "ru"
     change={"English":"en","Русский":"ru","/en":"en","/ru":"ru"}.get(text)
     en=language(uid,fallback,change)=="en"
-    if not OWNER:
-        if secrets.compare_digest(text.encode(),("/pair "+CODE).encode()):
-            OWNER_FILE.write_text(str(uid),encoding="ascii")
-            return send(uid,"Готово! Теперь заявки будут приходить сюда. Нажмите /start.")
-        return send(uid,"Setup in progress. Please come back later." if en else "Бот ещё настраивается. Вернитесь позже.")
+    if text=="/id":
+        return send(uid,("Your Telegram ID — " if en else "Ваш Telegram ID — ")+str(uid))
     if text=="/language":
         return send(uid,"Выберите язык / Choose a language",reply_markup=dict(resize_keyboard=True,keyboard=[[dict(text="Русский"),dict(text="English")]]))
     if uid==OWNER and not change and text and not text.startswith("/") and m.get("reply_to_message"):
@@ -106,6 +132,9 @@ def handle(m):
             return send(uid,"Please wait 30 seconds before sending another request." if en else "Подождите 30 секунд перед следующей заявкой.")
         locale=json.loads(payload["data"]).get("lang")
         en=language(uid,"en" if en else "ru",locale if locale in ("en","ru") else "en" if en else "ru")=="en"
+        if OWNER is None:
+            last[uid]=time.monotonic()
+            return draft(uid,payload,en)
         user=m["from"].get("username")
         who="@"+user if user else "без @имени"
         number=str(m["message_id"])
@@ -116,7 +145,7 @@ def handle(m):
                 DB.execute("INSERT OR REPLACE INTO routes(msg,uid,created) VALUES(?,?,?)",
                            (sent["message_id"],uid,int(time.time())))
         except (ApiError,OSError,ValueError,sqlite3.Error):
-            return send(uid,"Delivery unconfirmed. Contact Andrey at "+CONTACT if en else "Доставка не подтверждена. Напишите Андрею напрямую — "+CONTACT)
+            return draft(uid,payload,en,failed=True)
         last[uid]=time.monotonic()
         return send(uid,f"Request #{number} sent to Andrey. We’ll agree on the price and timeline before the deposit. Contact me at "+CONTACT if en else f"Заявка № {number} передана Андрею. Стоимость и срок согласуем до аванса. Для прямой связи — "+CONTACT,reply_markup=keyboard(en))
     if text in ("Цены","Prices","/prices"):
@@ -141,7 +170,7 @@ def handle(m):
     return send(uid,intro,reply_markup=keyboard(en))
 
 def main():
-    global TOKEN,URL,OWNER,OWNER_FILE,CODE,DB
+    global TOKEN,URL,OWNER,DB
     TOKEN=os.getenv("BOT_TOKEN") or getpass.getpass("Токен нового бота от BotFather (ввод скрыт): ").strip()
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",TOKEN):
         print("Проверьте формат токена.");return
@@ -158,12 +187,9 @@ def main():
     with DB:
         DB.execute("CREATE TABLE IF NOT EXISTS routes(msg INTEGER PRIMARY KEY,uid INTEGER,created INTEGER)")
         DB.execute("DELETE FROM routes WHERE created<?",(int(time.time())-2592000,))
-    OWNER_FILE=state/(str(me["id"])+".txt")
-    OWNER=int(OWNER_FILE.read_text().strip()) if OWNER_FILE.exists() else None
-    CODE=secrets.token_hex(8)
-    print("Бот https://t.me/"+me["username"])
-    if not OWNER:print("Отправьте своему боту одним сообщением /pair "+CODE)
-    else:print("Владелец уже привязан. Отправьте боту /start")
+    OWNER=recipient()
+    print("Бот https://t.me/"+me["username"],flush=True)
+    print("Автоотправка заявок включена." if OWNER else "Меню открыто. Заявки через личный чат @neksoradev.",flush=True)
     api("setMyCommands",language_code="en",commands=[dict(command=k,description=v) for k,v in [("start","Open menu"),("prices","View prices"),("contact","Contact Andrey"),("language","Change language")]])
     api("setMyCommands",commands=[dict(command=k,description=v) for k,v in [
         ("start","Открыть меню"),("prices","Посмотреть цены"),("contact","Написать Андрею"),("language","Русский / English")]])
@@ -177,8 +203,6 @@ def main():
                     handle(update.get("message",{}))
                 except (ApiError,OSError,ValueError):
                     print("Не удалось ответить. Проверьте соединение и доступность личного чата.")
-                if not OWNER and OWNER_FILE.exists():
-                    OWNER=int(OWNER_FILE.read_text().strip())
         except ApiError as e:
             if e.args[0] in (401,404,409):raise
             time.sleep(5)
